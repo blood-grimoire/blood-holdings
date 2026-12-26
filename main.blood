@@ -1,0 +1,716 @@
+// Blood Holdings — a read-only XRPL account-objects observer
+// written in Blood, of the blood-grimoire house. One of the
+// thirteen Batch B casts of the exsanguination map: the read
+// family. Holdings is the spell the pagination walker rides.
+//
+// The law of this spell, stated in its own house: Holdings reads
+// every ledger object one account owns, page by page, following
+// the node's markers to the end of the set, and returns the set
+// in a normalized shape with provenance. The spell never signs.
+// The spell never submits. The only method it speaks is
+// account_objects, and account_objects changes nothing on any
+// ledger.
+//
+// Usage: blood_holdings <policy-file> <account> [limit] [node-url]
+//   The limit is the page size, 1 to 100, default 10. The node
+//   defaults to http://s.altnet.rippletest.net:51234/ — a public
+//   XRPL testnet node in its plain-HTTP form.
+//
+// Verdicts:
+//   HOLDINGS type=<LedgerEntryType> index=<H>  (one per object)
+//   HOLDINGS_TOTAL objects=<n> pages=<p>
+//   WITNESS node=<u> ledger_index=<n> retrieved_unix=<t>
+//        validated=<b>
+//   DENY rule=<rule> url=<u>          (the Gate verdict, verbatim)
+//                                     exit 1
+//   HOLDINGS_ERROR error=<node error | bad_response | transport |
+//        bad_marker | walk_stuck stop=<s>> ...   exit 1
+//   HOLDINGS_ERROR account_shape account=<a>   exit 2
+//   HOLDINGS_ERROR error=bad_limit    exit 2
+//   POLICY_ERROR ... (as Blood Gate)  exit 2
+//   HOLDINGS_ERROR usage              exit 2
+//
+// The walk follows the marker laws of the blood-xrpl read frame
+// (readframe.blood, walk_begin and walk_step), embedded here and
+// pinned to the package by identical test vectors in both repos:
+// a page with no marker ends the walk; a marker equal to the
+// previous page's marker stops the walk as stuck, because the
+// node is handing back the same page forever; fifty pages stop
+// the walk as stuck, because an unbounded walk is a bug, not a
+// read. A stuck walk renders its error and no partial set: this
+// spell never dresses a partial walk as a whole one.
+//
+// The witness ledger_index is the first page's ledger
+// reference: the ledger the walk opened on. The node names it
+// ledger_current_index for an open-ledger answer and
+// ledger_index for a pinned one; the spell reads either. Pages can
+// straddle a ledger close on a busy account; the chapter says
+// so, and the fixture account the proof walks is quiet.
+//
+// The account meets the Census shape check before the wire:
+// length, a leading 'r', the XRPL base58 alphabet. Shape only,
+// no checksum, stated in the open as Census stated it. A marker
+// the node returns is validated before it rides the next
+// request: printable ASCII with no quote and no backslash, at
+// most 256 characters — nothing that can break out of the JSON
+// string it rides in. Real markers need the room: this node's
+// account_objects marker is two hashes joined by a comma. That
+// check is what makes the marker's interpolation safe.
+//
+// Capabilities: pkg/http's declared set (Clock, Fs, Net, Process,
+// Random, Scheduler) plus this spell's own Fs read of the policy
+// file, the Clock for the witness line, and Stdio. Plain HTTP
+// only: pkg/tls is unaudited. The spell holds no keys and signs
+// nothing.
+
+namespace blood_holdings
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_scheme_char(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == 43 || b == 45 || b == 46
+}
+
+priv fn is_host_char(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == 45 || b == 46
+}
+
+priv fn is_hex(b: u8) -> bool {
+    is_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn is_bracket_char(b: u8) -> bool {
+    is_hex(b) || b == 58 || b == 46
+}
+
+priv fn lower(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        out.push(if b >= 65 && b <= 90 { b + 32 } else { b })
+        i = i + 1
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn find_or_end(s: str, needle: str) -> u64 {
+    s.find(needle) ?? s.len()
+}
+
+priv fn percent_ok(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 37 {
+            if i + 2 >= s.len() { return false }
+            if !is_hex(s.byte(i + 1)) || !is_hex(s.byte(i + 2)) { return false }
+            i = i + 3
+        } else {
+            i = i + 1
+        }
+    }
+    true
+}
+
+priv fn labels_ok(host: str) -> bool {
+    if host.len() == 0 { return false }
+    let first = host.byte(0)
+    if first == 46 || first == 45 { return false }
+    if host.byte(host.len() - 1) == 46 { return false }
+    let label_start = true
+    let i: u64 = 0
+    while i < host.len() {
+        let b = host.byte(i)
+        if b == 46 {
+            if label_start { return false }
+            label_start = true
+        } else {
+            if label_start && b == 45 { return false }
+            label_start = false
+        }
+        i = i + 1
+    }
+    true
+}
+
+struct Parsed {
+    ok: bool,
+    reason: str,
+    scheme: str,
+    host: str,
+    bracketed: bool,
+    port: u64,
+    has_port: bool,
+}
+
+priv fn bad(reason: str) -> Parsed {
+    Parsed { ok: false, reason: reason.clone(), scheme: "", host: "", bracketed: false, port: 0, has_port: false }
+}
+
+// The Blood Vessel parse, returning fields instead of a verdict line. The
+// rules and their order are identical to blood-vessel v1.
+pub fn parse(url: str) -> Parsed {
+    let i: u64 = 0
+    while i < url.len() {
+        let b = url.byte(i)
+        if b < 33 || b == 127 { return bad("control_char") }
+        i = i + 1
+    }
+    let hash = find_or_end(url, "#")
+    let frag = if hash < url.len() { url[hash + 1..url.len()] } else { "" }
+    let rest = url[0..hash]
+    let colon = find_or_end(rest, ":")
+    if colon >= rest.len() { return bad("missing_scheme") }
+    let scheme_raw = rest[0..colon]
+    if scheme_raw.len() == 0 || !is_alpha(scheme_raw.byte(0)) { return bad("bad_scheme") }
+    let si: u64 = 1
+    while si < scheme_raw.len() {
+        if !is_scheme_char(scheme_raw.byte(si)) { return bad("bad_scheme") }
+        si = si + 1
+    }
+    if colon + 3 > rest.len() || rest[colon + 1..colon + 3] != "//" { return bad("missing_slashes") }
+    let after = rest[colon + 3..rest.len()]
+    let slash = find_or_end(after, "/")
+    let qmark = find_or_end(after, "?")
+    let auth_end = if slash < qmark { slash } else { qmark }
+    let authority = after[0..auth_end]
+    let tail = after[auth_end..after.len()]
+    if find_or_end(authority, "@") < authority.len() { return bad("credentials_in_url") }
+    let bracketed = authority.len() > 0 && authority.byte(0) == 91
+    let host = ""
+    let port_str = ""
+    let has_port = false
+    if bracketed {
+        let close = find_or_end(authority, "]")
+        if close >= authority.len() { return bad("bad_host_char") }
+        host = authority[1..close].clone()
+        let behind = authority[close + 1..authority.len()]
+        if behind.len() > 0 {
+            if behind.byte(0) != 58 { return bad("bad_host_char") }
+            has_port = true
+            port_str = behind[1..behind.len()].clone()
+        }
+    } else {
+        let c = find_or_end(authority, ":")
+        if c < authority.len() {
+            has_port = true
+            host = authority[0..c].clone()
+            port_str = authority[c + 1..authority.len()].clone()
+        } else {
+            host = authority.clone()
+        }
+    }
+    if host.len() == 0 { return bad("empty_host") }
+    if bracketed {
+        let hi: u64 = 0
+        while hi < host.len() {
+            if !is_bracket_char(host.byte(hi)) { return bad("bad_host_char") }
+            hi = hi + 1
+        }
+    } else {
+        let hi: u64 = 0
+        while hi < host.len() {
+            if !is_host_char(host.byte(hi)) { return bad("bad_host_char") }
+            hi = hi + 1
+        }
+        if !labels_ok(host) { return bad("bad_host_char") }
+    }
+    let port: u64 = 0
+    if has_port {
+        if port_str.len() == 0 { return bad("bad_port") }
+        let pi: u64 = 0
+        while pi < port_str.len() {
+            if !is_digit(port_str.byte(pi)) { return bad("bad_port") }
+            pi = pi + 1
+        }
+        let pj: u64 = 0
+        while pj < port_str.len() {
+            if port <= 65535 { port = port * 10 + (port_str.byte(pj) - 48).to_u64() }
+            pj = pj + 1
+        }
+        if port == 0 || port > 65535 { return bad("port_out_of_range") }
+    }
+    let path = ""
+    let query = ""
+    if tail.len() > 0 && tail.byte(0) == 47 {
+        let q = find_or_end(tail, "?")
+        path = tail[0..q].clone()
+        if q < tail.len() { query = tail[q + 1..tail.len()].clone() }
+    } else if tail.len() > 0 && tail.byte(0) == 63 {
+        query = tail[1..tail.len()].clone()
+    }
+    if !percent_ok(path) || !percent_ok(query) || !percent_ok(frag) { return bad("bad_percent") }
+    Parsed {
+        ok: true, reason: "", scheme: lower(scheme_raw), host: lower(host),
+        bracketed: bracketed, port: port, has_port: has_port,
+    }
+}
+
+struct Policy {
+    schemes: Vec<str>,
+    hosts: Vec<str>,
+    ports: Vec<u64>,
+    allow_http: bool,
+    allow_private: bool,
+    error_line: u64,
+}
+
+pub fn parse_policy(text: str) -> Policy {
+    let pol = Policy {
+        schemes: [], hosts: [], ports: [],
+        allow_http: false, allow_private: false, error_line: 0,
+    }
+    let lines = text.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line.len() > 0 && line.byte(0) != 35 {
+            let sp = find_or_end(line, " ")
+            if sp >= line.len() {
+                pol.error_line = i + 1
+                return pol
+            }
+            let directive = line[0..sp]
+            let value = line[sp + 1..line.len()].trim()
+            if directive == "scheme" {
+                if value.len() == 0 { pol.error_line = i + 1; return pol }
+                pol.schemes.push(lower(value))
+            } else if directive == "host" {
+                if value.len() == 0 { pol.error_line = i + 1; return pol }
+                pol.hosts.push(lower(value))
+            } else if directive == "port" {
+                if value.len() == 0 { pol.error_line = i + 1; return pol }
+                let digits = true
+                let di: u64 = 0
+                while di < value.len() {
+                    if !is_digit(value.byte(di)) { digits = false }
+                    di = di + 1
+                }
+                if !digits { pol.error_line = i + 1; return pol }
+                pol.ports.push(std.num.parse_u64(value) ?? 0)
+            } else if directive == "allow_http" || directive == "allow_private" {
+                if value != "true" && value != "false" {
+                    pol.error_line = i + 1
+                    return pol
+                }
+                if directive == "allow_http" {
+                    pol.allow_http = value == "true"
+                } else {
+                    pol.allow_private = value == "true"
+                }
+            } else {
+                pol.error_line = i + 1
+                return pol
+            }
+        }
+        i = i + 1
+    }
+    if pol.schemes.len() == 0 { pol.schemes.push("https") }
+    pol
+}
+
+// Four dot-separated decimal octets, each 0..255: (is_ip, a, b, c, d).
+priv fn ipv4(host: str) -> (bool, u64, u64, u64, u64) {
+    let parts: Vec<u64> = []
+    let cur: u64 = 0
+    let digits: u64 = 0
+    let i: u64 = 0
+    while i <= host.len() {
+        if i == host.len() || host.byte(i) == 46 {
+            if digits == 0 || digits > 3 || cur > 255 { return (false, 0, 0, 0, 0) }
+            parts.push(cur)
+            cur = 0
+            digits = 0
+        } else {
+            let b = host.byte(i)
+            if !is_digit(b) { return (false, 0, 0, 0, 0) }
+            cur = cur * 10 + (b - 48).to_u64()
+            digits = digits + 1
+        }
+        i = i + 1
+    }
+    if parts.len() != 4 { return (false, 0, 0, 0, 0) }
+    (true, parts[0], parts[1], parts[2], parts[3])
+}
+
+priv fn is_private_host(p: Parsed) -> bool {
+    if p.bracketed {
+        let h = p.host
+        if h == "::1" || h == "::" { return true }
+        if h.starts_with("fe8") || h.starts_with("fe9") || h.starts_with("fea") || h.starts_with("feb") { return true }
+        if h.starts_with("fc") || h.starts_with("fd") { return true }
+        return false
+    }
+    if p.host == "localhost" { return true }
+    let (is_ip, a, b, _c, _d) = ipv4(p.host)
+    if !is_ip { return false }
+    if a == 0 || a == 10 || a == 127 { return true }
+    if a == 172 && b >= 16 && b <= 31 { return true }
+    if a == 192 && b == 168 { return true }
+    if a == 169 && b == 254 { return true }
+    if a == 100 && b >= 64 && b <= 127 { return true }
+    false
+}
+
+priv fn host_matches(pat: str, host: str) -> bool {
+    if pat == "*" { return true }
+    if pat == host { return true }
+    if pat.starts_with("*.") {
+        let suffix = pat[1..pat.len()]
+        return host.len() > suffix.len() && host.ends_with(suffix)
+    }
+    false
+}
+
+pub fn judge(pol: Policy, url: str) -> str {
+    let p = parse(url)
+    if !p.ok {
+        return "DENY rule=invalid_url reason=${p.reason} url=$url"
+    }
+    if p.scheme == "http" && !pol.allow_http {
+        return "DENY rule=cleartext_http url=$url"
+    }
+    let scheme_ok = false
+    let si: u64 = 0
+    while si < pol.schemes.len() {
+        if pol.schemes[si] == p.scheme { scheme_ok = true }
+        si = si + 1
+    }
+    if !scheme_ok {
+        return "DENY rule=scheme_not_allowed url=$url"
+    }
+    if is_private_host(p) && !pol.allow_private {
+        return "DENY rule=private_address url=$url"
+    }
+    if pol.ports.len() > 0 {
+        let effective = if p.has_port {
+            p.port
+        } else if p.scheme == "http" {
+            80
+        } else if p.scheme == "https" {
+            443
+        } else {
+            0
+        }
+        let port_ok = false
+        let pi: u64 = 0
+        while pi < pol.ports.len() {
+            if pol.ports[pi] == effective { port_ok = true }
+            pi = pi + 1
+        }
+        if !port_ok {
+            return "DENY rule=port_not_allowed url=$url"
+        }
+    }
+    let hi: u64 = 0
+    while hi < pol.hosts.len() {
+        if host_matches(pol.hosts[hi], p.host) {
+            return "ALLOW url=$url"
+        }
+        hi = hi + 1
+    }
+    "DENY rule=host_not_allowed url=$url"
+}
+
+priv fn in_alphabet(b: u8) -> bool {
+    let alphabet = "rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz"
+    let i: u64 = 0
+    while i < alphabet.len() {
+        if alphabet.byte(i) == b { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Shape only: length, the leading 'r', and the alphabet. Not a checksum.
+pub fn account_shape_ok(account: str) -> bool {
+    if account.len() < 25 || account.len() > 35 { return false }
+    if account.byte(0) != 114 { return false }
+    let i: u64 = 0
+    while i < account.len() {
+        if !in_alphabet(account.byte(i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+@derive(std.Json)
+struct Obj {
+    LedgerEntryType: str,
+    index: str,
+}
+
+@derive(std.Json)
+struct RpcResult {
+    account: Option<str>,
+    account_objects: Option<Vec<Obj>>,
+    error: Option<str>,
+    ledger_current_index: Option<u64>,
+    ledger_index: Option<u64>,
+    limit: Option<u64>,
+    marker: Option<str>,
+    status: Option<str>,
+    validated: Option<bool>,
+}
+
+@derive(std.Json)
+struct PageResponse {
+    result: RpcResult,
+}
+
+pub fn decode_response(text: str) -> PageResponse fails { std.json.Bad } {
+    std.json.decode<PageResponse>(text.trim())?
+}
+
+// The page cap of every walk this spell drives.
+pub fn page_cap() -> u64 {
+    50
+}
+
+// The marker laws, embedded from the blood-xrpl read frame
+// (readframe.blood). The test vectors below are the package's
+// own vectors, so the two implementations cannot drift silently.
+// Returns (done, stuck, stop).
+pub fn walk_verdict(has_marker: bool, marker_text: str, prev_marker: str, pages: u64) -> (bool, bool, str) {
+    if !has_marker {
+        (true, false, "end")
+    } else if marker_text.len() > 0 && marker_text == prev_marker {
+        (false, true, "marker_repeat")
+    } else if pages >= page_cap() {
+        (false, true, "page_cap")
+    } else {
+        (false, false, "")
+    }
+}
+
+// A marker rides inside the next request body, inside a JSON
+// string. The check admits printable ASCII with no quote and
+// no backslash, at most 256 characters: nothing that could
+// break out of the string. Real markers need the room: this
+// node's account_objects marker is two hashes joined by a
+// comma.
+pub fn marker_ok(m: str) -> bool {
+    if m.len() == 0 || m.len() > 256 { return false }
+    let i: u64 = 0
+    while i < m.len() {
+        let b = m.byte(i)
+        if b < 33 || b > 126 || b == 34 || b == 92 { return false }
+        i = i + 1
+    }
+    true
+}
+
+// A page-size argument: one to three digits, value 1 to 100.
+pub fn limit_ok(s: str) -> bool {
+    if s.len() == 0 || s.len() > 3 { return false }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return false }
+        v = v * 10 + (b - 48).to_u64()
+        i = i + 1
+    }
+    v >= 1 && v <= 100
+}
+
+pub fn render_page_rows(objs: Vec<Obj>) -> str {
+    let out = ""
+    for o in objs {
+        out.push("HOLDINGS type=${o.LedgerEntryType} index=${o.index}\n")
+    }
+    out
+}
+
+fn fetch_page(node: str, body: str) -> (str, bool) needs { http.Client } {
+    try {
+        let reply = post(node, body)?
+        (reply, true)
+    } catch {
+        http.ClientError.Request { .. } => ("", false),
+        http.ClientError.Response { .. } => ("", false),
+    }
+}
+
+// Drives the walk. Returns the full output text and the exit
+// code. A failed or stuck walk returns its error line only: no
+// partial set is ever dressed as a whole one.
+fn walk(node: str, acct: str, limit: str, now: i64) -> (str, u8) needs { http.Client } {
+    let rows = ""
+    let pages: u64 = 0
+    let items: u64 = 0
+    let prev_marker = ""
+    let marker_text = ""
+    let have_marker = false
+    let first_ledger: u64 = 0
+    let first_valid = false
+    let have_first = false
+    loop {
+        let marker_part = if have_marker { ",\"marker\":\"$marker_text\"" } else { "" }
+        let body = "{\"method\":\"account_objects\",\"params\":[{\"account\":\"$acct\",\"ledger_index\":\"validated\",\"limit\":$limit$marker_part}]}"
+        let fetched = fetch_page(node, body)
+        if !fetched.1 {
+            return ("HOLDINGS_ERROR error=transport node=$node\n", 1)
+        }
+        let decoded: Option<PageResponse> = try {
+            .Some(decode_response(fetched.0)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match decoded {
+            None => {
+                return ("HOLDINGS_ERROR error=bad_response node=$node\n", 1)
+            }
+            Some(resp) => {
+                let r = resp.result
+                if r.error is Some(e) {
+                    return ("HOLDINGS_ERROR error=$e node=$node\n", 1)
+                }
+                match r.account_objects {
+                    None => {
+                        return ("HOLDINGS_ERROR error=bad_shape node=$node\n", 1)
+                    }
+                    Some(objs) => {
+                        if !have_first {
+                            first_ledger = r.ledger_current_index ?? (r.ledger_index ?? 0)
+                            first_valid = r.validated ?? false
+                            have_first = true
+                        }
+                        pages = pages + 1
+                        items = items + objs.len()
+                        rows.push(render_page_rows(objs))
+                        let next_text: str = match r.marker {
+                            Option.Some(m) => m.clone(),
+                            Option.None => "",
+                        }
+                        let next_have: bool = r.marker is Some(_)
+                        if next_have && !marker_ok(next_text) {
+                            return ("HOLDINGS_ERROR error=bad_marker node=$node\n", 1)
+                        }
+                        let (done, stuck, stop) = walk_verdict(next_have, next_text, prev_marker, pages)
+                        if stuck {
+                            return ("HOLDINGS_ERROR error=walk_stuck stop=$stop pages=$pages node=$node\n", 1)
+                        }
+                        if done {
+                            rows.push("HOLDINGS_TOTAL objects=$items pages=$pages\nWITNESS node=$node ledger_index=$first_ledger retrieved_unix=$now validated=$first_valid\n")
+                            return (rows, 0)
+                        }
+                        prev_marker = next_text.clone()
+                        marker_text = next_text.clone()
+                        have_marker = next_have
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.write_out("HOLDINGS_ERROR usage\n")?
+            2
+        } else if !(try { std.sys.Fs.exists(args[0])? } catch { std.sys.IoError { .. } => false }) {
+            std.sys.Stdio.write_out("POLICY_ERROR file=${args[0]}\n")?
+            2
+        } else {
+            let text = std.sys.Fs.read_text(args[0])?
+            let pol = parse_policy(text)
+            if pol.error_line > 0 {
+                std.sys.Stdio.write_out("POLICY_ERROR line=${pol.error_line}\n")?
+                2
+            } else if !account_shape_ok(args[1]) {
+                std.sys.Stdio.write_out("HOLDINGS_ERROR account_shape account=${args[1]}\n")?
+                2
+            } else {
+                let limit = if args.len() > 2 && args[2] != "-" { args[2].clone() } else { "10" }
+                if !limit_ok(limit) {
+                    std.sys.Stdio.write_out("HOLDINGS_ERROR error=bad_limit limit=$limit\n")?
+                    2
+                } else {
+                    let node = if args.len() > 3 { args[3].clone() } else { "http://s.altnet.rippletest.net:51234/" }
+                    let verdict = judge(pol, node)
+                    if verdict.starts_with("DENY") {
+                        std.sys.Stdio.write_out("${verdict}\n")?
+                        1
+                    } else {
+                        let acct = args[1]
+                        let cfg = http.ClientFetchConfig { allow_http: pol.allow_http, allow_private_ips: pol.allow_private }
+                        provide { http.DnsLookup, http.ClientFetch(cfg) } {
+                            let now = std.sys.Clock.wall().ns / 1_000_000_000i64
+                            let (out, code) = walk(node, acct, limit, now)
+                            std.sys.Stdio.write_out(out)?
+                            code
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the walk laws match the read frame vectors" {
+    let (d1, s1, stop1) = walk_verdict(false, "", "", 1)
+    assert d1 && !s1 && stop1 == "end"
+    let (d2, s2, _stop2) = walk_verdict(true, "m1", "", 1)
+    assert !d2 && !s2
+    let (d3, s3, _stop3) = walk_verdict(true, "m2", "m1", 2)
+    assert !d3 && !s3
+    let (d4, s4, stop4) = walk_verdict(false, "", "m2", 3)
+    assert d4 && !s4 && stop4 == "end"
+    let (d5, s5, stop5) = walk_verdict(true, "m1", "m1", 2)
+    assert !d5 && s5 && stop5 == "marker_repeat"
+    let (d6, s6, stop6) = walk_verdict(true, "m2", "m1", 50)
+    assert !d6 && s6 && stop6 == "page_cap"
+}
+
+test "the marker and limit checks hold their shapes" {
+    assert marker_ok("9F2EAB12")
+    assert marker_ok("abc123")
+    assert marker_ok("03F02988B700193B4CB3BA619D3D6A176BFFA958D3F19319A621F8733C6D291C,50E537D48BADF26B660E074A17D9622AEB395B41BBE5C6B9CFA2385D1D6DF9EC")
+    assert !marker_ok("ab\"cd")
+    assert !marker_ok("ab\\cd")
+    assert !marker_ok("")
+    assert limit_ok("1")
+    assert limit_ok("10")
+    assert limit_ok("100")
+    assert !limit_ok("0")
+    assert !limit_ok("101")
+    assert !limit_ok("1e3")
+}
+
+test "a page decodes and its rows render" {
+    let text = "{\"result\":{\"account\":\"rx1M3XPrzog4bcyo3ENdgCmDL27r6HZiT\",\"account_objects\":[{\"Flags\":0,\"LedgerEntryType\":\"NFTokenPage\",\"index\":\"0A90E7CF92B196FD8324F696090EEA233ED13650FFFFFFFFFFFFFFFFFFFFFFFF\"},{\"Flags\":1114112,\"LedgerEntryType\":\"RippleState\",\"index\":\"1B2C3D4E5F60718293A4B5C6D7E8F90123456789ABCDEF0123456789ABCDEF\"}],\"ledger_current_index\":794195,\"limit\":2,\"marker\":\"1B2C3D4E5F60718293A4B5C6D7E8F90123456789ABCDEF0123456789ABCDEF\",\"status\":\"success\",\"validated\":true}}"
+    let resp = decode_response(text)?
+    match resp.result.account_objects {
+        Some(objs) => {
+            let out = render_page_rows(objs)
+            assert out == "HOLDINGS type=NFTokenPage index=0A90E7CF92B196FD8324F696090EEA233ED13650FFFFFFFFFFFFFFFFFFFFFFFF\nHOLDINGS type=RippleState index=1B2C3D4E5F60718293A4B5C6D7E8F90123456789ABCDEF0123456789ABCDEF\n"
+            assert resp.result.marker is Some(_)
+        }
+        None => assert false
+    }
+}
+
+test "an error shape decodes with its error word" {
+    let text = "{\"result\":{\"error\":\"actNotFound\",\"ledger_current_index\":794200,\"status\":\"error\",\"validated\":false}}"
+    let resp = decode_response(text)?
+    assert resp.result.error is Some("actNotFound")
+    assert resp.result.account_objects is None
+}
+
+fn post(url: str, body_text: str) -> str needs { http.Client } fails { http.ClientError } {
+    let req = http.ClientRequest.post(url)
+        .with_json_body(body_text)
+        .with_timeout(http.ClientTimeout { total_ms: 20_000 })
+        .with_max_response_bytes(262144)
+    let resp = http.Client.execute(req)?
+    std.text.from_utf8_lossy(resp.bytes())
+}
